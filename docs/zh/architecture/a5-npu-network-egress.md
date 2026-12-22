@@ -93,19 +93,64 @@ static const uint8_t gUbMainboardIdList950[] = {
 
 表中 NPU 的网口类型只有 `UE_TYPE_MESH`、`UE_TYPE_CLOS`、`UE_TYPE_UBOE` 三种，都是 UB 类。
 
-### 依据三：规则表里的 RoCE 层没有 NPU 网口
+### 依据三：服务器规则表的 RoCE 层用的是主机网卡地址，不是 NPU 网口
 
-每条规则末尾的 `CLOS_LEVEL3` 定义在 `product_server.c:36`：
+服务器上每种机型的规则末尾都有一项 `CLOS_LEVEL3`，定义在 `product_server.c:35`：
 
 ```c
-{.level = NET_LAYER_ROCE, .netType = NET_TYPE_CLOS, .ueNum = 0, .instanceIdFunc = GetNetInstanceIdForCluster}
+#define CLOS_LEVEL3 \
+    {.level = NET_LAYER_ROCE, .netType = NET_TYPE_CLOS, .ueNum = 0, .instanceIdFunc = GetNetInstanceIdForCluster}
 ```
 
-这一层的编号是 `NET_LAYER_ROCE`，但 `ueNum = 0`，即没有任何 NPU 网口，只是一个占位。
+`ueNum = 0` 的意思是：这一层不列出任何 NPU 的网口（代码里称 UB Entity）。其他各层都在 `ueList` 里写明使用 NPU 的哪个网口，例如 `{.dieId = UDIE_0, .feId = 0, .type = UE_TYPE_UBOE}`。RoCE 层没有这样一项。
+
+RoCE 层的地址另取。`product_server.c:658` 对它单独分流：
+
+```c
+    /* RoCE 层（level 3）走独立路径，不查 UEList */
+    if (levelInfo->level == NET_LAYER_ROCE) {
+        return ProcessLayerRoce(npuId, layer);
+    }
+```
+
+`ProcessLayerRoce` 在 `rank_info_types.c:339`，它调用 `GetRoceIpFromXml` 取地址，并把端口标记为 `d2h`：
+
+```c
+    TopoAddrResult ret = GetRoceIpFromXml(npu_id, &ip);
+    if (ret != TOPO_SUCCESS || ip.addr[0] == '\0') {
+        return (ret != TOPO_SUCCESS) ? ret : TOPO_ERR_NOT_FOUND;
+    }
+    NetLayerInit(layer, PROC_ROCE_LEVEL, "cluster");
+    ...
+    AddrAddPort(&addr, "d2h");
+```
+
+`GetRoceIpFromXml` 在 `npu_nic_affinity.c:1648`，头文件 `npu_nic_affinity.h:26` 对它的说明是：
+
+> 优先解析 virtualTopology.xml 得到 NPU-NIC 亲和关系；XML 不可用时改用驱动接口 hal_get_topo_info_by_device_id_and_nic_name 构建亲和矩阵。随后在亲和且地址可解析的网卡中按分组规则为该 NPU 分配 IP；网卡地址优先读取 HCA 的 GID 表
+
+也就是说，这一层的 RoCE 地址是与该 NPU 亲和的那块主机网卡的 IP。如果取不到地址，这一层不会加入拓扑。
+
+这条依据说明：A+K 服务器上 A5 的 RoCE 确实存在，但它的出口是与 NPU 配对的主机网卡，不是 NPU 自己的网口。
 
 ### 依据四：设备侧 RoCE Endpoint 只允许 A2 创建
 
-`src/base_comm/resources/endpoints/aicpu_ts_roce_endpoint.cc` 的 `Init`：
+用户通过接口 `HcommEndpointCreate` 创建 Endpoint，传入协议和位置（主机侧或设备侧）。`src/base_comm/resources/endpoints/endpoint.cc:136` 按“协议 + 位置”选择 Endpoint 类，RoCE 的两项是：
+
+| 协议 | 位置 | 创建的类 |
+|---|---|---|
+| `COMM_PROTOCOL_ROCE` | `ENDPOINT_LOC_TYPE_HOST` | `CpuRoceEndpoint` |
+| `COMM_PROTOCOL_ROCE` | `ENDPOINT_LOC_TYPE_DEVICE` | `AicpuTsRoceEndpoint` |
+
+“设备侧 RoCE”指的就是后一项：RoCE 使用部署在设备侧的网卡。`AicpuTsRoceEndpoint` 取网卡时把部署位置写死为设备侧（`aicpu_ts_roce_endpoint.cc:147`）：
+
+```cpp
+    info.netdevDeployment = HCCL_NETDEV_DEPLOYMENT_DEVICE;
+```
+
+这个类虽然以 AICPU_TS 命名，AICPU_TS 和 AIV 两种引擎的设备侧 RoCE 通道用的都是它（`aicpu_ts_roce_dev_loc_channel.cc:243`、`aiv_roce_dev_loc_channel.cc:312`）。
+
+`HcommEndpointCreate` 创建对象后会调用它的 `Init`（`hcomm_endpoint_c_adpt.cc:242`）。`aicpu_ts_roce_endpoint.cc:181` 的 `Init` 有两道检查：
 
 ```cpp
 HcclResult AicpuTsRoceEndpoint::Init()
@@ -117,7 +162,7 @@ HcclResult AicpuTsRoceEndpoint::Init()
         {DevType::DEV_TYPE_910B, DevType::DEV_TYPE_910_93}, endpointDesc_.protocol, endpointDesc_.loc.locType));
 ```
 
-`CheckDevTypeSupport` 在 `src/base_comm/common/dev_type_utils.cc`，当前芯片类型不在列表里就返回 `HCCL_E_NOT_SUPPORT`。列表里只有 `DEV_TYPE_910B` 和 `DEV_TYPE_910_93`，没有 950。
+`CheckDevTypeSupport` 在 `src/base_comm/common/dev_type_utils.cc`，当前芯片类型不在列表里就返回 `HCCL_E_NOT_SUPPORT`。列表里只有 `DEV_TYPE_910B` 和 `DEV_TYPE_910_93`，没有 950。所以在 A5 上创建设备侧 RoCE Endpoint 时，`HcommEndpointCreate` 会返回失败。
 
 ### 依据五：文档对网卡位置与协议的规定
 
